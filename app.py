@@ -159,6 +159,181 @@ def get_carpeta_individual(cid):
         conn.close()
 
 
+# ── Versiones de una flota («Oferta 1», «Oferta 2»…) ─────────────────────────
+# La flota sigue siendo una sola fila de `carpetas` (la versión en curso). Cada versión es una foto completa
+# (vehículos, coberturas, primas, oferta…) guardada aparte. No existe ruta para borrarlas.
+
+# Lo que identifica a la flota y NO forma parte de una versión: al recuperar una oferta esto no cambia.
+_VERSION_FUERA = ('id', 'nombre', 'estado', 'historico', 'creadaEn', 'creado_por', 'corredor_id',
+                  'estudiando_por', 'actualizadaEn')
+_VERSION_ESTADOS = ('guardada', 'enviada', 'aceptada', 'descartada')
+
+
+def _num_es(v):
+    """Importe tolerante: 1650 · '1650.00' · '1.650,00' · '1650,5 €' → float (0 si no es un número)."""
+    if v is None or isinstance(v, bool):
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = ''.join(ch for ch in str(v) if ch.isdigit() or ch in ',.-')
+    if not s:
+        return 0.0
+    if ',' in s:
+        s = s.replace('.', '').replace(',', '.')
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _version_foto(data):
+    """Parte del JSON de la carpeta que compone una versión + sus cifras de resumen."""
+    foto = {k: v for k, v in (data or {}).items() if k not in _VERSION_FUERA}
+    trabajo = [r for r in (foto.get('trabajo') or []) if isinstance(r, dict) and str(r.get('matricula') or '').strip()]
+    filas = trabajo or [r for r in (foto.get('original') or []) if isinstance(r, dict) and str(r.get('matricula') or '').strip()]
+    solicitada = sum(_num_es(r.get('prima_referencia')) for r in filas)
+    mmt = 0.0
+    for r in (foto.get('oferta') or []):
+        if not isinstance(r, dict):
+            continue
+        ov = str(r.get('_primaOverride') or '').strip()
+        mmt += _num_es(ov) if ov else _num_es(r.get('oferta_prima_mmt'))
+    texto = json.dumps(foto, ensure_ascii=False, sort_keys=True)
+    return foto, texto, len(filas), round(solicitada, 2), round(mmt, 2), hashlib.sha256(texto.encode('utf-8')).hexdigest()
+
+
+def _version_guardar(conn, cid, data, usuario, nota):
+    """Inserta la versión siguiente de la flota. Devuelve (numero, creada). Si la versión en curso es idéntica
+    a la última guardada no se duplica: devuelve ese número y creada=False."""
+    _, texto, n, sol, mmt, huella = _version_foto(data)
+    ult = conn.execute("SELECT numero, huella FROM carpeta_versiones WHERE carpeta_id=? ORDER BY numero DESC LIMIT 1", [cid]).fetchone()
+    if ult and ult['huella'] == huella:
+        return ult['numero'], False
+    numero = (ult['numero'] if ult else 0) + 1
+    conn.execute("""INSERT INTO carpeta_versiones (carpeta_id, numero, nota, creada_por, creada_en, num_vehiculos,
+                    prima_solicitada, prima_mmt, huella, data) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                 [cid, numero, (nota or '')[:500], (usuario or '')[:80], datetime.now(timezone.utc).isoformat(), n, sol, mmt, huella, texto])
+    return numero, True
+
+
+def _version_fila(r):
+    return {'numero': r['numero'], 'nombre': f"Oferta {r['numero']}", 'estado': r['estado'], 'nota': r['nota'],
+            'creada_por': r['creada_por'], 'creada_en': r['creada_en'], 'num_vehiculos': r['num_vehiculos'],
+            'prima_solicitada': r['prima_solicitada'], 'prima_mmt': r['prima_mmt']}
+
+
+@app.route('/carpetas/<cid>/versiones', methods=['GET'])
+@require_key
+def get_versiones(cid):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT data, updated_at FROM carpetas WHERE id=?", [cid]).fetchone()
+        if not row:
+            return jsonify({'error': 'Carpeta no encontrada'}), 404
+        _, _, n, sol, mmt, huella = _version_foto(json.loads(row['data'] or '{}'))
+        filas = conn.execute("""SELECT numero, estado, nota, creada_por, creada_en, num_vehiculos, prima_solicitada, prima_mmt, huella
+                                FROM carpeta_versiones WHERE carpeta_id=? ORDER BY numero DESC""", [cid]).fetchall()
+        return jsonify({
+            'en_curso': {'num_vehiculos': n, 'prima_solicitada': sol, 'prima_mmt': mmt, 'actualizada_en': row['updated_at'],
+                         # número de la versión guardada que es idéntica a lo que hay en curso (o null si hay cambios sin guardar como oferta)
+                         'igual_a': next((f['numero'] for f in filas if f['huella'] == huella), None)},
+            'versiones': [_version_fila(f) for f in filas],
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/carpetas/<cid>/versiones', methods=['POST'])
+@require_key
+def post_version(cid):
+    """Guarda la versión en curso (lo que hay en BD) como la siguiente «Oferta N»."""
+    body = request.get_json(silent=True) or {}
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT data FROM carpetas WHERE id=?", [cid]).fetchone()
+        if not row:
+            return jsonify({'ok': False, 'error': 'Carpeta no encontrada'}), 404
+        numero, creada = _version_guardar(conn, cid, json.loads(row['data'] or '{}'), body.get('usuario'), body.get('nota'))
+        if creada:
+            conn.execute("INSERT INTO audit_log (usuario, accion, detalle, ip, ts) VALUES (?, ?, ?, ?, ?)",
+                         [body.get('usuario') or '', 'version_guardada', f'{cid} · Oferta {numero}', request.remote_addr or '', datetime.now(timezone.utc).isoformat()])
+        conn.commit()
+        return jsonify({'ok': True, 'numero': numero, 'creada': creada})
+    finally:
+        conn.close()
+
+
+@app.route('/carpetas/<cid>/versiones/<int:numero>', methods=['GET'])
+@require_key
+def get_version(cid, numero):
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT * FROM carpeta_versiones WHERE carpeta_id=? AND numero=?", [cid, numero]).fetchone()
+        if not r:
+            return jsonify({'error': 'Versión no encontrada'}), 404
+        return jsonify({**_version_fila(r), 'data': json.loads(r['data'] or '{}')})
+    finally:
+        conn.close()
+
+
+@app.route('/carpetas/<cid>/versiones/<int:numero>', methods=['PUT'])
+@require_key
+def put_version(cid, numero):
+    """Solo cambia la etiqueta (estado) o la nota. El contenido de una versión no se modifica nunca."""
+    body = request.get_json(silent=True) or {}
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT estado, nota FROM carpeta_versiones WHERE carpeta_id=? AND numero=?", [cid, numero]).fetchone()
+        if not r:
+            return jsonify({'ok': False, 'error': 'Versión no encontrada'}), 404
+        estado = body.get('estado', r['estado'])
+        if estado not in _VERSION_ESTADOS:
+            return jsonify({'ok': False, 'error': 'Estado no válido'}), 400
+        nota = str(body.get('nota', r['nota']) or '')[:500]
+        conn.execute("UPDATE carpeta_versiones SET estado=?, nota=? WHERE carpeta_id=? AND numero=?", [estado, nota, cid, numero])
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/carpetas/<cid>/versiones/<int:numero>/recuperar', methods=['POST'])
+@require_key
+def recuperar_version(cid, numero):
+    """Pone una versión guardada como versión en curso. Antes guarda lo que había en curso como la siguiente
+    «Oferta N» (si no era idéntico a la última guardada), así nunca se pierde nada."""
+    body = request.get_json(silent=True) or {}
+    usuario = body.get('usuario') or ''
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT data FROM carpetas WHERE id=?", [cid]).fetchone()
+        v = conn.execute("SELECT data FROM carpeta_versiones WHERE carpeta_id=? AND numero=?", [cid, numero]).fetchone()
+        if not row or not v:
+            conn.rollback()
+            return jsonify({'ok': False, 'error': 'Flota o versión no encontrada'}), 404
+        actual = json.loads(row['data'] or '{}')
+        guardada, creada = _version_guardar(conn, cid, actual, usuario, f'Guardada automáticamente antes de recuperar la Oferta {numero}')
+        ahora = datetime.now(timezone.utc).isoformat()
+        nueva = {k: actual[k] for k in _VERSION_FUERA if k in actual}
+        nueva.update(json.loads(v['data'] or '{}'))
+        nueva['historico'] = list(actual.get('historico') or []) + [{
+            'fecha': ahora, 'accion': f'Recuperada la Oferta {numero}',
+            'observaciones': (f'Lo que había en curso quedó guardado como Oferta {guardada}' if creada else f'Lo que había en curso ya estaba guardado como Oferta {guardada}'),
+            'usuario': usuario}]
+        nueva['actualizadaEn'] = ahora
+        conn.execute("UPDATE carpetas SET data=?, updated_at=? WHERE id=?", [json.dumps(nueva, ensure_ascii=False), ahora, cid])
+        conn.execute("INSERT INTO audit_log (usuario, accion, detalle, ip, ts) VALUES (?, ?, ?, ?, ?)",
+                     [usuario, 'version_recuperada', f'{cid} · Oferta {numero} (en curso guardado como Oferta {guardada})', request.remote_addr or '', ahora])
+        conn.commit()
+        return jsonify({'ok': True, 'recuperada': numero, 'guardada_como': guardada, 'guardada_nueva': creada})
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 @app.route('/carpetas', methods=['POST'])
 @require_key
 def post_carpetas():

@@ -74,6 +74,26 @@ CREATE INDEX IF NOT EXISTS idx_carpetas_corredor ON carpetas(corredor_id);
 CREATE INDEX IF NOT EXISTS idx_carpetas_estado   ON carpetas(estado);
 CREATE INDEX IF NOT EXISTS idx_carpetas_updated  ON carpetas(updated_at DESC);
 
+-- Versiones de una flota («Oferta 1», «Oferta 2»…): foto completa del estudio en un momento dado.
+-- Tabla aparte y solo aditiva: la flota sigue siendo UNA fila en `carpetas` (la versión en curso).
+-- Las versiones no se borran nunca (no hay ruta de borrado).
+CREATE TABLE IF NOT EXISTS carpeta_versiones (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    carpeta_id    TEXT NOT NULL,
+    numero        INTEGER NOT NULL,
+    estado        TEXT NOT NULL DEFAULT 'guardada',
+    nota          TEXT NOT NULL DEFAULT '',
+    creada_por    TEXT NOT NULL DEFAULT '',
+    creada_en     TEXT NOT NULL DEFAULT (datetime('now')),
+    num_vehiculos INTEGER NOT NULL DEFAULT 0,
+    prima_solicitada REAL NOT NULL DEFAULT 0,
+    prima_mmt     REAL NOT NULL DEFAULT 0,
+    huella        TEXT NOT NULL DEFAULT '',
+    data          TEXT NOT NULL DEFAULT '{{}}',
+    UNIQUE (carpeta_id, numero)
+);
+CREATE INDEX IF NOT EXISTS idx_carpeta_versiones_carpeta ON carpeta_versiones(carpeta_id, numero);
+
 CREATE TABLE IF NOT EXISTS vehiculos_silverdat (
     matricula      TEXT PRIMARY KEY,
     datos          TEXT NOT NULL,
