@@ -159,9 +159,62 @@ def get_carpeta_individual(cid):
         conn.close()
 
 
+def _mat_norm(m):
+    return ''.join(ch for ch in str(m or '') if ch.isalnum()).upper()
+
+
+@app.route('/carpetas/<cid>/podar', methods=['POST'])
+@require_key
+def podar_carpeta(cid):
+    """Al aplicar una plantilla nueva en Estudio: deja en SINCO, oferta y datos guardados por matrícula solo los
+    vehículos que siguen en la flota. Se hace aquí, en el servidor, porque el guardado normal conserva a propósito
+    estos campos cuando llegan vacíos (protección contra guardados parciales) y no dejaría vaciarlos."""
+    body = request.get_json(silent=True) or {}
+    quedan = {_mat_norm(m) for m in (body.get('matriculas') or [])} - {''}
+    if not quedan:
+        return jsonify({'ok': False, 'error': 'Faltan las matrículas de la flota'}), 400
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT data FROM carpetas WHERE id=?", [cid]).fetchone()
+        if not row:
+            conn.rollback()
+            return jsonify({'ok': False, 'error': 'Carpeta no encontrada'}), 404
+        data = json.loads(row['data'] or '{}')
+        quitado = {}
+        for k in ('sincoResultados', 'oferta'):
+            filas = data.get(k)
+            if isinstance(filas, list):
+                def mat(r):
+                    return _mat_norm(r.get('matricula') or r.get('Matrícula') or r.get('Matricula')) if isinstance(r, dict) else ''
+                nuevas = [r for r in filas if mat(r) == '' or mat(r) in quedan]
+                if len(nuevas) != len(filas):
+                    quitado[k] = len(filas) - len(nuevas)
+                    data[k] = nuevas
+        for k in ('catalogoSeleccion', 'verificacionOk', 'verificacionRegistro'):
+            mapa = data.get(k)
+            if isinstance(mapa, dict):
+                nuevo = {m: v for m, v in mapa.items() if _mat_norm(m) in quedan}
+                if len(nuevo) != len(mapa):
+                    quitado[k] = len(mapa) - len(nuevo)
+                    data[k] = nuevo
+        if quitado:
+            ahora = datetime.now(timezone.utc).isoformat()
+            conn.execute("UPDATE carpetas SET data=?, updated_at=? WHERE id=?", [json.dumps(data, ensure_ascii=False), ahora, cid])
+            conn.execute("INSERT INTO audit_log (usuario, accion, detalle, ip, ts) VALUES (?, ?, ?, ?, ?)",
+                         [body.get('usuario') or '', 'plantilla_aplicada', f'{cid} · quitado por matrícula: {json.dumps(quitado, ensure_ascii=False)}', request.remote_addr or '', ahora])
+        conn.commit()
+        return jsonify({'ok': True, 'quitado': quitado})
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 # ── Versiones de una flota («Oferta 1», «Oferta 2»…) ─────────────────────────
 # La flota sigue siendo una sola fila de `carpetas` (la versión en curso). Cada versión es una foto completa
-# (vehículos, coberturas, primas, oferta…) guardada aparte. No existe ruta para borrarlas.
+# (vehículos, coberturas, primas, oferta…) guardada aparte. Borrar una versión no toca la versión en curso.
 
 # Lo que identifica a la flota y NO forma parte de una versión: al recuperar una oferta esto no cambia.
 _VERSION_FUERA = ('id', 'nombre', 'estado', 'historico', 'creadaEn', 'creado_por', 'corredor_id',
@@ -209,7 +262,10 @@ def _version_guardar(conn, cid, data, usuario, nota):
     ult = conn.execute("SELECT numero, huella FROM carpeta_versiones WHERE carpeta_id=? ORDER BY numero DESC LIMIT 1", [cid]).fetchone()
     if ult and ult['huella'] == huella:
         return ult['numero'], False
-    numero = (ult['numero'] if ult else 0) + 1
+    # el número de una oferta borrada no se reutiliza: se sigue desde el más alto que haya existido
+    tope = conn.execute("SELECT seq FROM carpeta_versiones_num WHERE carpeta_id=?", [cid]).fetchone()
+    numero = max(ult['numero'] if ult else 0, tope['seq'] if tope else 0) + 1
+    conn.execute("INSERT INTO carpeta_versiones_num (carpeta_id, seq) VALUES (?, ?) ON CONFLICT(carpeta_id) DO UPDATE SET seq=excluded.seq", [cid, numero])
     conn.execute("""INSERT INTO carpeta_versiones (carpeta_id, numero, nota, creada_por, creada_en, num_vehiculos,
                     prima_solicitada, prima_mmt, huella, data) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                  [cid, numero, (nota or '')[:500], (usuario or '')[:80], datetime.now(timezone.utc).isoformat(), n, sol, mmt, huella, texto])
@@ -237,6 +293,7 @@ def get_versiones(cid):
             'en_curso': {'num_vehiculos': n, 'prima_solicitada': sol, 'prima_mmt': mmt, 'actualizada_en': row['updated_at'],
                          # número de la versión guardada que es idéntica a lo que hay en curso (o null si hay cambios sin guardar como oferta)
                          'igual_a': next((f['numero'] for f in filas if f['huella'] == huella), None)},
+            'siguiente': max([f['numero'] for f in filas] + [(conn.execute("SELECT seq FROM carpeta_versiones_num WHERE carpeta_id=?", [cid]).fetchone() or {'seq': 0})['seq']]) + 1,
             'versiones': [_version_fila(f) for f in filas],
         })
     finally:
@@ -291,6 +348,28 @@ def put_version(cid, numero):
             return jsonify({'ok': False, 'error': 'Estado no válido'}), 400
         nota = str(body.get('nota', r['nota']) or '')[:500]
         conn.execute("UPDATE carpeta_versiones SET estado=?, nota=? WHERE carpeta_id=? AND numero=?", [estado, nota, cid, numero])
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/carpetas/<cid>/versiones/<int:numero>/borrar', methods=['POST'])
+@require_key
+def borrar_version(cid, numero):
+    """Borra una oferta guardada (pedido por el jefe el 30/11). La versión en curso no se toca y los números de las
+    demás no cambian. Queda apuntado en la auditoría quién la borró."""
+    body = request.get_json(silent=True) or {}
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT num_vehiculos, prima_mmt, creada_por, creada_en FROM carpeta_versiones WHERE carpeta_id=? AND numero=?", [cid, numero]).fetchone()
+        if not r:
+            return jsonify({'ok': False, 'error': 'Versión no encontrada'}), 404
+        conn.execute("DELETE FROM carpeta_versiones WHERE carpeta_id=? AND numero=?", [cid, numero])
+        conn.execute("INSERT INTO audit_log (usuario, accion, detalle, ip, ts) VALUES (?, ?, ?, ?, ?)",
+                     [body.get('usuario') or '', 'version_borrada',
+                      f"{cid} · Oferta {numero} ({r['num_vehiculos']} veh., MMT {r['prima_mmt']}, creada por {r['creada_por']} el {r['creada_en'][:10]})",
+                      request.remote_addr or '', datetime.now(timezone.utc).isoformat()])
         conn.commit()
         return jsonify({'ok': True})
     finally:
