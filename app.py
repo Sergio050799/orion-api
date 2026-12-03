@@ -7,6 +7,7 @@ Auth:   header X-Api-Key
 import os
 import json
 import hashlib
+import hmac
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -18,6 +19,8 @@ from db import get_conn, init_db, hash_password, verify_password
 API_KEY = os.environ.get('ORION_API_KEY', 'dev_secret_local')
 
 app = Flask(__name__)
+# Tope de tamaño por petición: una flota grande completa pesa pocos MB; nada legítimo se acerca a esto.
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024
 init_db()
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -25,7 +28,8 @@ init_db()
 def require_key(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if request.headers.get('X-Api-Key') != API_KEY:
+        # Comparación en tiempo constante: no deja adivinar la clave midiendo lo que tarda la respuesta.
+        if not hmac.compare_digest((request.headers.get('X-Api-Key') or '').encode('utf-8'), API_KEY.encode('utf-8')):
             return jsonify({'error': 'No autorizado'}), 401
         return f(*args, **kwargs)
     return decorated
@@ -516,31 +520,6 @@ def post_carpetas():
                               request.remote_addr or '', now_iso()])
             conn.commit()
 
-        elif action == 'replaceAll':
-            carpetas = body.get('carpetas', [])
-            try:
-                conn.execute("DELETE FROM carpetas")
-                for c in carpetas:
-                    cid = str(c.get('id') or '').strip()
-                    if not cid:
-                        continue
-                    nombre, estado, cif, tomador, actividad, corredor_id, creado_por = _extract_carpeta_meta(c)
-                    conn.execute("""
-                        INSERT INTO carpetas
-                            (id, nombre, estado, cif, tomador, actividad, corredor_id,
-                             creado_por, updated_at, data)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            nombre=excluded.nombre, estado=excluded.estado,
-                            cif=excluded.cif, tomador=excluded.tomador,
-                            actividad=excluded.actividad, corredor_id=excluded.corredor_id,
-                            updated_at=excluded.updated_at, data=excluded.data
-                    """, [cid, nombre, estado, cif, tomador, actividad, corredor_id,
-                          creado_por, now_iso(), json.dumps(c)])
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
         else:
             return jsonify({'error': 'Acción desconocida'}), 400
     finally:
@@ -675,10 +654,6 @@ def post_corredores():
             except Exception:
                 conn.rollback()
                 raise
-
-        elif action == 'deleteAll':
-            conn.execute("DELETE FROM corredores")
-            conn.commit()
 
         else:
             return jsonify({'error': 'Acción desconocida'}), 400

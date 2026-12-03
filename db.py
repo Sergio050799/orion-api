@@ -2,6 +2,7 @@ import sqlite3
 import json
 import os
 import hashlib
+import hmac
 import binascii
 
 DB_PATH = os.environ.get('ORION_DB_PATH', '/opt/orion/data/orion.db')
@@ -17,12 +18,12 @@ def hash_password(password: str) -> tuple:
 
 def verify_password(password: str, stored_hash: str, salt) -> bool:
     if salt is None:
-        return hashlib.sha256(password.encode('utf-8')).hexdigest() == stored_hash
+        return hmac.compare_digest(hashlib.sha256(password.encode('utf-8')).hexdigest(), str(stored_hash or ''))
     h = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), str(salt).encode('utf-8'), 260_000).hex()
-    return h == stored_hash
+    return hmac.compare_digest(h, str(stored_hash or ''))
 
-_HASH_DEFAULT  = '30f2bc83fcd6b4d3834e8950c1cd6addb82cc807fc0eca261fe718da79cbbea5'  # MMT2026
-_HASH_OUMAIMA  = 'e66b4384174b20f1565815e67a9623c4a5ae206f4d91d6eed11b1762f7edfe83'  # MMT2027
+_HASH_DEFAULT  = '30f2bc83fcd6b4d3834e8950c1cd6addb82cc807fc0eca261fe718da79cbbea5'
+_HASH_OUMAIMA  = 'e66b4384174b20f1565815e67a9623c4a5ae206f4d91d6eed11b1762f7edfe83'
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS usuarios (
@@ -470,13 +471,6 @@ CREATE TABLE IF NOT EXISTS flota_anual (
     UNIQUE(flota_id, año)
 );
 CREATE INDEX IF NOT EXISTS idx_flota_anual_flota ON flota_anual(flota_id);
-
-INSERT OR IGNORE INTO usuarios (id, username, password_hash, rol) VALUES
-  ('usr_titan',   'TITAN',   '{_HASH_DEFAULT}', 'usuario'),
-  ('usr_carlos',  'CARLOS',  '{_HASH_DEFAULT}', 'usuario'),
-  ('usr_mmt',     'MMT',     '{_HASH_DEFAULT}', 'usuario'),
-  ('usr_sergio',  'SERGIO',  '{_HASH_DEFAULT}', 'admin'),
-  ('usr_oumaima', 'OUMAIMA', '{_HASH_OUMAIMA}', 'usuario');
 """
 
 # ─── Datos iniciales de primas (se insertan solo si la tabla está vacía) ──────
@@ -890,9 +884,23 @@ def _migrar_tarifa(conn):
                         AND (clave<>? OR descripcion<>?)""", (clave, desc, cat, tsup, mod, clave, desc))
 
 
+USUARIOS_INICIALES = f"""
+INSERT OR IGNORE INTO usuarios (id, username, password_hash, rol) VALUES
+  ('usr_titan',   'TITAN',   '{_HASH_DEFAULT}', 'usuario'),
+  ('usr_carlos',  'CARLOS',  '{_HASH_DEFAULT}', 'usuario'),
+  ('usr_mmt',     'MMT',     '{_HASH_DEFAULT}', 'usuario'),
+  ('usr_sergio',  'SERGIO',  '{_HASH_DEFAULT}', 'admin'),
+  ('usr_oumaima', 'OUMAIMA', '{_HASH_OUMAIMA}', 'usuario');
+"""
+
+
 def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
+    # Usuarios iniciales: SOLO en una base de datos recién creada. Antes se reinsertaban en cada arranque,
+    # así que un usuario dado de baja volvía a existir con la contraseña inicial.
+    if conn.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0] == 0:
+        conn.executescript(USUARIOS_INICIALES)
     conn.commit()
     conn.close()
     migrate_db()
